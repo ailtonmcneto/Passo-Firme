@@ -1,6 +1,6 @@
 import {
     obterSessao, salvarRascunho, resumirDisponibilidade, avaliarRascunho, gerarPlanoLocal, obterHoje, atualizarCadastro,
-    concluirBloco, pularBloco, responderCobertura,
+    preverAlteracoes, concluirBloco, pularBloco, responderCobertura,
 } from './api.js';
 import { hojeLocal, somarDias, diaDaSemana, diferencaEmDias } from './util/datas.js';
 import { rotuloDoTipo, textoMudancas, textoPassoDado, textoProximoEstudo, lerHojeDaUrl, dataCurta } from './ui/textos.js';
@@ -276,25 +276,88 @@ function alternativa(valor, texto) {
     return rotulo;
 }
 
+// Recebe ids de matérias; devolve os nomes delas no rascunho, separados por vírgula.
+// Ex.: nomesDasMaterias(['his', 'por']) → 'Português, História' (na ordem do cadastro).
+function nomesDasMaterias(ids) {
+    return rascunho.topicos.filter(topico => ids.includes(topico.id)).map(topico => topico.nome).join(', ');
+}
+
+// Recebe as escapatórias da viabilidade e a área das alternativas; acrescenta nela as saídas
+// que valem tanto no plano novo quanto no plano em andamento.
+// Ex.: escapatórias com novoFim '2026-12-19' e sem prova → nota, "Ajustar meus horários" e
+// "Estender o período até 19/12".
+function mostrarSaidas(saidas, alternativas) {
+    // Mais horários em cada dia: K = minutos a mais ÷ 30, para cima (§3.4).
+    if (saidas.maisTempo.minutosPorDia !== null) alternativas.append(elemento('p', 'demonstracao-nota', 'Uma opção: marque mais ' + Math.ceil(saidas.maisTempo.minutosPorDia / 30) + ' horário(s) em cada dia em que já estuda.'));
+    alternativas.append(botaoAcao('Ajustar meus horários', 'ajustar-horarios'));
+    // Estender só existe sem prova (a data da prova não muda) e dentro do limite de 366 dias.
+    if (!rascunho.plano.dataAvaliacao && saidas.maisTempo.novoFim && diferencaEmDias(rascunho.plano.inicio, saidas.maisTempo.novoFim) < 366) {
+        alternativas.append(botaoAcao('Estender o período até ' + formatarData(saidas.maisTempo.novoFim), 'estender'));
+    }
+    // Retirar todas as matérias não é saída: o plano ficaria vazio.
+    const removidos = saidas.removerTopicos.removidos;
+    if (removidos.length && removidos.length < rascunho.topicos.length) {
+        alternativas.append(botaoAcao('Retirar do plano: ' + nomesDasMaterias(removidos), 'retirar-sugeridas'));
+    }
+}
+
+// Recebe os números da reta final; devolve a alternativa (radio) para ativá-la.
+// Ex.: retaFinal com 4 horários e cobertura 25% → "Ativar reta final: todos os 4 horários ... Cobertura de 25%. ...".
+function alternativaRetaFinal(retaFinal) {
+    return alternativa('COBERTURA', 'Ativar reta final: todos os ' + retaFinal.capacidadeEstudo +
+        ' horários da janela viram estudo, com revezamento entre matérias. Cobertura de ' + retaFinal.cobertura.percentual + '%. As revisões voltam depois da data-alvo.');
+}
+
+// Conferência com o plano em andamento (docs/front.md §3.4). Os números vêm de
+// preverAlteracoes: são os do replanejamento, de hoje até o fim, descontando o que já foi
+// feito. Nada é gravado aqui; só ao tocar em "Aplicar alterações" (avancar).
+// Ex.: em 04/12 com Geografia a mais → "Faltam 7 blocos. De hoje até 13/12, seu tempo cobre 56% ...".
+async function conferirEmAndamento() {
+    const previa = await preverAlteracoes(rascunho, hoje);
+    // As ações "Estender" e "Retirar" leem as saídas daqui, como no plano novo.
+    viabilidade = previa.viabilidade;
+    mostrarEtapa('conferir');
+    buscar('#aviso-substituicao').hidden = true;
+    const alternativas = buscar('#alternativas-plano');
+    // A data-alvo é a da prova, se houver; senão, o fim do plano (as datas do cadastro revisto).
+    const alvo = formatarData(rascunho.plano.dataAvaliacao || rascunho.plano.fim);
+    buscar('#numeros-andamento').textContent = 'De hoje até ' + alvo + ': ' + viabilidade.capacidadeEstudo +
+        ' horários de estudo. As matérias ainda pedem ' + viabilidade.demandaTotal + '.';
+    if (viabilidade.viavel) {
+        buscar('#situacao-plano').textContent = 'Cabe no seu tempo. Ao aplicar, o plano é refeito de hoje em diante. Os passos dados continuam no seu percurso.';
+    } else {
+        buscar('#situacao-plano').textContent = 'Faltam ' + viabilidade.deficit + ' blocos. De hoje até ' + alvo +
+            ', seu tempo cobre ' + viabilidade.cobertura.percentual + '% do que as matérias ainda pedem.';
+        // Sem "Reduzir passagens" (o replanejamento não tem essa saída) e sem "Montar assim
+        // mesmo": ao aplicar, o plano já sai com o que cabe, e a nota abaixo diz isso.
+        mostrarSaidas(viabilidade.escapatorias, alternativas);
+        // Com a reta final ativa, a cobertura parcial não aparece (como no percurso): o plano
+        // usa todos os horários da janela, e o número do plano normal confundiria.
+        if (previa.cobertura !== 'ATIVA') {
+            alternativas.append(elemento('p', 'demonstracao-nota', 'Se aplicar assim, o plano fica com cobertura parcial de ' +
+                viabilidade.cobertura.percentual + '%. Os passos dados continuam no seu percurso.'));
+        }
+    }
+    // Reta final: a mesma alternativa do plano novo enquanto o aluno não a ativou; se já está
+    // ativa, só a linha avisando. Marcar e aplicar chama responderCobertura depois (avancar).
+    const podeAtivar = ['PERGUNTAR', 'RECUSADA'].includes(previa.cobertura) && previa.retaFinal && !previa.retaFinal.bloqueante;
+    if (podeAtivar) alternativas.append(alternativaRetaFinal(previa.retaFinal));
+    if (previa.cobertura === 'ATIVA') alternativas.append(elemento('p', 'demonstracao-nota', 'A reta final continua ativa até ' + alvo + '.'));
+}
+
 async function conferir() {
     const alternativas = buscar('#alternativas-plano'); alternativas.replaceChildren();
-    // Plano em andamento: a avaliação de plano novo não vale (o início já passou e parte do
-    // tempo já foi usado). A viabilidade de verdade vem do replanejamento, depois de aplicar.
+    // Os três números de plano novo só valem antes de o plano começar. Em andamento, eles dão
+    // lugar a uma frase com os números de hoje até o fim.
     buscar('.numeros-plano').hidden = emAndamento();
-    if (emAndamento()) {
-        viabilidade = null;
-        mostrarEtapa('conferir');
-        buscar('#aviso-substituicao').hidden = true;
-        buscar('#situacao-plano').textContent = 'Seu plano já começou. Ao aplicar, ele é refeito de hoje em diante com as respostas e os horários novos. Os passos dados continuam no seu percurso.';
-        return;
-    }
+    buscar('#numeros-andamento').hidden = !emAndamento();
+    if (emAndamento()) { await conferirEmAndamento(); return; }
     viabilidade = await avaliarRascunho(rascunho, hoje);
     mostrarEtapa('conferir');
     buscar('#numero-total').textContent = viabilidade.blocosNoPeriodo;
     buscar('#numero-estudo').textContent = viabilidade.capacidadeEstudo;
     buscar('#numero-demanda').textContent = viabilidade.demandaTotal;
     buscar('#aviso-substituicao').hidden = !cronograma;
-    const nomes = ids => rascunho.topicos.filter(topico => ids.includes(topico.id)).map(topico => topico.nome).join(', ');
     if (viabilidade.viavel) {
         buscar('#situacao-plano').textContent = 'Cabe no seu tempo. O algoritmo distribui os estudos conforme suas respostas e reserva espaço para revisões.';
     } else {
@@ -302,25 +365,17 @@ async function conferir() {
             ? 'São ' + rascunho.topicos.length + ' matérias e só ' + viabilidade.capacidadeEstudo + ' blocos de estudo. Ajuste o plano para incluir todas.'
             : 'Faltam ' + viabilidade.deficit + ' blocos. Seu tempo cobre ' + viabilidade.cobertura.percentual + '% do que as matérias pedem.';
         const saidas = viabilidade.escapatorias;
-        if (saidas.maisTempo.minutosPorDia !== null) alternativas.append(elemento('p', 'demonstracao-nota', 'Uma opção: marque mais ' + Math.ceil(saidas.maisTempo.minutosPorDia / 30) + ' horário(s) em cada dia em que já estuda.'));
-        alternativas.append(botaoAcao('Ajustar meus horários', 'ajustar-horarios'));
-        if (saidas.maisTempo.novoFim && diferencaEmDias(rascunho.plano.inicio, saidas.maisTempo.novoFim) < 366) {
-            alternativas.append(botaoAcao('Estender o período até ' + formatarData(saidas.maisTempo.novoFim), 'estender'));
-        }
-        if (saidas.removerTopicos.removidos.length && saidas.removerTopicos.removidos.length < rascunho.topicos.length) {
-            alternativas.append(botaoAcao('Retirar do plano: ' + nomes(saidas.removerTopicos.removidos), 'retirar-sugeridas'));
-        }
+        mostrarSaidas(saidas, alternativas);
         if (!viabilidade.bloqueante) {
             alternativas.append(alternativa('PARCIAL', 'Montar assim mesmo, com cobertura parcial de ' + viabilidade.cobertura.percentual + '%.'));
             if (saidas.reduzirDemanda.suficiente) {
                 const detalhes = saidas.reduzirDemanda.topicos.filter(topico => topico.antes !== topico.depois)
-                    .map(topico => nomes([topico.id]) + ': ' + topico.antes + ' → ' + topico.depois + ' blocos').join('; ');
+                    .map(topico => nomesDasMaterias([topico.id]) + ': ' + topico.antes + ' → ' + topico.depois + ' blocos').join('; ');
                 alternativas.append(alternativa('REDUZIR_DEMANDA', 'Reduzir passagens. ' + detalhes + '.'));
             }
         }
         if (viabilidade.retaFinal && !viabilidade.retaFinal.bloqueante) {
-            alternativas.append(alternativa('COBERTURA', 'Ativar reta final: todos os ' + viabilidade.retaFinal.capacidadeEstudo +
-                ' horários da janela viram estudo, com revezamento entre matérias. Cobertura de ' + viabilidade.retaFinal.cobertura.percentual + '%. As revisões voltam depois da data-alvo.'));
+            alternativas.append(alternativaRetaFinal(viabilidade.retaFinal));
         }
     }
 }
@@ -350,7 +405,12 @@ async function avancar() {
         await salvar(); await conferir();
     } else if (emAndamento()) {
         // Plano em andamento: as alterações são aplicadas sobre ele, sem perder o histórico.
+        // A escolha é lida antes, porque mostrar o plano salvo redesenha a tela.
+        const ativarRetaFinal = buscar('input[name="escolha"]:checked')?.value === 'COBERTURA';
         await atualizarCadastro(rascunho, hoje);
+        // Se o aluno marcou a reta final, ela é ativada sobre o plano já atualizado. São duas
+        // gravações: a resposta à reta final vale para o cadastro novo, então vem depois dele.
+        if (ativarRetaFinal) await responderCobertura(true, hoje);
         await mostrarPlanoSalvo(hoje, 'Alterações aplicadas. O plano foi refeito de hoje em diante.');
     } else {
         const selecionada = buscar('input[name="escolha"]:checked');
