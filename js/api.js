@@ -266,21 +266,48 @@ export async function pularBloco(blocoId, hoje) {
     return { ok: true };
 }
 
+// Recebe a sessão, o cadastro revisto (já copiado) e hoje; devolve o cronograma refeito com o
+// cadastro novo, sem gravar nada.
+// Ex.: refazerComCadastro(sessao em G3, rascunho com Geografia, '2026-12-04')
+//      → cronograma com Geografia, replanejado de 04/12 em diante.
+// É a conta comum de atualizarCadastro (que grava o resultado) e de preverAlteracoes (que só
+// mostra). Ficar num lugar só garante que a prévia e o que é aplicado dão o mesmo número.
+function refazerComCadastro(sessao, copia, hoje) {
+    const atual = exigirCronograma(sessao);
+    // A validação é a do cadastro, mas o início tem que ser o do plano e o fim, a partir de hoje.
+    const { plano, topicos, celulas } = prepararRascunho(copia, hoje, atual.plano.inicio);
+    return fluxo.atualizarCadastro(atual, { plano, topicos, celulas }, hoje);
+}
+
 // Recebe o cadastro revisto ({ plano, topicos, celulas }) de um plano em andamento e hoje;
 // devolve { viabilidade, mudancas } do plano refeito.
 // Ex.: atualizarCadastro(rascunho com terça 19:00 a mais, '2026-12-02')
 //      → { viabilidade: {...}, mudancas: [{ causa: 'HORARIOS_ALTERADOS', ... }, ...] }.
-// A validação é a do cadastro, mas o início tem que ser o do plano e o fim, a partir de hoje.
 export async function atualizarCadastro(rascunho, hoje) {
     const copia = structuredClone(rascunho);
     let cronograma;
     await atualizarSessao(sessao => {
-        const atual = exigirCronograma(sessao);
-        const { plano, topicos, celulas } = prepararRascunho(copia, hoje, atual.plano.inicio);
-        cronograma = { ...fluxo.atualizarCadastro(atual, { plano, topicos, celulas }, hoje), cadastro: copia };
+        cronograma = { ...refazerComCadastro(sessao, copia, hoje), cadastro: copia };
         return { ...sessao, rascunho: copia, cronograma };
     });
     return structuredClone({ viabilidade: cronograma.viabilidade, mudancas: cronograma.mudancas });
+}
+
+// Recebe o cadastro revisto de um plano em andamento e hoje; devolve { viabilidade, cobertura,
+// retaFinal } de como o plano ficaria se as alterações fossem aplicadas, sem gravar nada.
+// Ex.: preverAlteracoes(rascunho com Geografia, '2026-12-04')
+//      → { viabilidade: { viavel: false, deficit: 7, ... }, cobertura: 'NAO_SE_APLICA', retaFinal: null }.
+// Os números são os do replanejamento (de hoje até o fim, descontando o que já foi feito), e
+// não os de avaliarRascunho, que contaria o período inteiro como se o plano fosse novo.
+export async function preverAlteracoes(rascunho, hoje) {
+    // Espera a fila para ler a sessão depois da última gravação pendente.
+    await fila;
+    const sessao = await carregar();
+    // As funções de js/fluxo.js nunca alteram o que recebem, e o rascunho vai copiado: a sessão
+    // em memória e o rascunho da tela ficam como estavam. Nada é gravado.
+    const previsto = refazerComCadastro(sessao, structuredClone(rascunho), hoje);
+    const { viabilidade, cobertura, retaFinal } = previsto;
+    return structuredClone({ viabilidade, cobertura, retaFinal });
 }
 
 // Recebe a resposta à reta final (true = ativar) e hoje; devolve { viabilidade, mudancas }.

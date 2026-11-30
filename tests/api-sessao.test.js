@@ -120,6 +120,77 @@ test('atualizarCadastro recusa outro início e fim no passado', async () => {
     assert.equal(gravada().revisao, revisao);
 });
 
+// O cadastro de base com Geografia a mais, uma matéria nova que importa muito e com domínio 1.
+const comGeografia = {
+    ...rascunho,
+    topicos: [...rascunho.topicos, { id: 'geo', nome: 'Geografia', peso: 4, dominio: 1 }],
+};
+
+test('preverAlteracoes sem mudar nada: os números do replanejamento, de hoje até o fim', async () => {
+    const api = await abrirApp();
+    await chegarEmG3(api);
+
+    const previa = await api.preverAlteracoes(rascunho, '2026-12-04');
+    const { viabilidade } = previa;
+    assert.equal(viabilidade.viavel, false);
+    assert.equal(viabilidade.capacidadeEstudo, 9);
+    assert.equal(viabilidade.demandaTotal, 11);
+    assert.equal(viabilidade.deficit, 2);
+    assert.deepEqual(viabilidade.cobertura, { percentual: 81 });
+    assert.equal(viabilidade.escapatorias.maisTempo.minutosPorDia, 30);
+    assert.equal(viabilidade.escapatorias.maisTempo.novoFim, '2026-12-14');
+    assert.deepEqual(viabilidade.escapatorias.removerTopicos.removidos, ['his']);
+    assert.equal(previa.cobertura, 'NAO_SE_APLICA');
+});
+
+test('preverAlteracoes com uma matéria nova não grava nem muda a sessão', async () => {
+    const api = await abrirApp();
+    await chegarEmG3(api);
+    const antes = structuredClone(gravada());
+    const emMemoria = await api.obterSessao();
+
+    const previa = await api.preverAlteracoes(comGeografia, '2026-12-04');
+    const { viabilidade } = previa;
+    assert.equal(viabilidade.viavel, false);
+    assert.equal(viabilidade.capacidadeEstudo, 9);
+    assert.equal(viabilidade.demandaTotal, 16);
+    assert.equal(viabilidade.deficit, 7);
+    assert.deepEqual(viabilidade.cobertura, { percentual: 56 });
+    assert.equal(viabilidade.escapatorias.maisTempo.novoFim, '2026-12-19');
+    assert.equal(previa.cobertura, 'NAO_SE_APLICA');
+
+    // Nada foi gravado, e a sessão em memória também ficou como estava.
+    assert.deepEqual(gravada(), antes);
+    assert.deepEqual(await api.obterSessao(), emMemoria);
+});
+
+test('preverAlteracoes perto do fim mostra a reta final', async () => {
+    const api = await abrirApp();
+    await chegarEmG3(api);
+
+    const previa = await api.preverAlteracoes(comGeografia, '2026-12-11');
+    assert.equal(previa.cobertura, 'PERGUNTAR');
+    assert.deepEqual(previa.viabilidade.cobertura, { percentual: 18 });
+    assert.deepEqual(previa.retaFinal, { capacidadeEstudo: 4, demandaTotal: 16, cobertura: { percentual: 25 }, bloqueante: false });
+});
+
+test('a prévia dá a mesma viabilidade que aplicar as alterações', async () => {
+    const api = await abrirApp();
+    await chegarEmG3(api);
+
+    const previa = await api.preverAlteracoes(comGeografia, '2026-12-04');
+    const aplicado = await api.atualizarCadastro(comGeografia, '2026-12-04');
+    assert.deepEqual(aplicado.viabilidade, previa.viabilidade);
+});
+
+test('preverAlteracoes recusa sem plano e com outro início', async () => {
+    const api = await abrirApp();
+    await assert.rejects(api.preverAlteracoes(rascunho, hoje), /ainda não tem um plano/);
+    await api.gerarPlanoLocal(rascunho, hoje);
+    const outroInicio = { ...rascunho, plano: { ...rascunho.plano, inicio: '2026-12-01' } };
+    await assert.rejects(api.preverAlteracoes(outroInicio, hoje), /início não muda/);
+});
+
 test('responderCobertura replaneja o dia antes de responder (G7)', async () => {
     const api = await abrirApp();
     await chegarEmG3(api);
